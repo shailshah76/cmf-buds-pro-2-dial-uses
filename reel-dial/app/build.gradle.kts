@@ -14,8 +14,8 @@ android {
         applicationId = "com.reeldial.app"
         minSdk = 26          // first version with gestures that can be held and continued
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
     }
     // The signing key stays out of Git. Without it, builds use Android's own debug key.
     val signing = if (keystoreFile.exists()) signingConfigs.create("project") {

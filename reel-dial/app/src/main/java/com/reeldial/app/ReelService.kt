@@ -47,9 +47,13 @@ class ReelService : AccessibilityService(), Finger.Screen {
     private var toastAt = -60_000L
 
     private val twist = Twist()
-    /** The list of comments, if they were open when last checked. */
-    private var comments: AccessibilityNodeInfo? = null
-    @Volatile private var openingComments = false
+    /** Whether comments were open when last checked, and the names that give them away. */
+    private var commentsOpen = false
+    private var openingComments = false
+    private var openedAt = -OPENING_MS
+    private var closedAt = -CLOSING_MS
+    private val signs = CommentSigns()
+    @Volatile private var commentList: AccessibilityNodeInfo? = null
 
     override fun onServiceConnected() {
         audio = getSystemService(AudioManager::class.java)
@@ -72,6 +76,7 @@ class ReelService : AccessibilityService(), Finger.Screen {
         }
         main.removeCallbacksAndMessages(null)
         finder.shutdown()
+        checker.shutdown()
         super.onDestroy()
     }
 
@@ -83,7 +88,7 @@ class ReelService : AccessibilityService(), Finger.Screen {
         if (!App.isOn(this)) return
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             // Perhaps the user opened comments by hand.
-            if (active && comments == null && !openingComments) lookForComments(triesLeft = 3)
+            if (active && !commentsOpen && !openingComments) lookForComments(triesLeft = 3)
         } else {
             refresh()
         }
@@ -120,8 +125,9 @@ class ReelService : AccessibilityService(), Finger.Screen {
             main.postDelayed(warmUp, 1500)
         } else {
             main.removeCallbacks(warmUp)
-            comments = null
+            commentsOpen = false
             openingComments = false
+            commentList = null
             finger.release()
             DialService.stop(this)
         }
@@ -172,18 +178,29 @@ class ReelService : AccessibilityService(), Finger.Screen {
         }
     }
 
-    /** Runs [inReel] at once, unless comments were open: then makes sure they still are first. */
+    /** Runs [inComments] if comments are on the screen, otherwise [inReel]. */
     private fun act(inComments: () -> Unit = {}, inReel: () -> Unit) {
         if (!active || openingComments) return
-        val list = comments ?: return inReel()
-        finder.execute {
-            val open = runCatching { list.refresh() && looksLikeList(list) }.getOrDefault(false)
+        // Nothing to check: comments have never been open, or are just sliding away.
+        if (!commentsOpen && (signs.known.isEmpty() || now() - closedAt < CLOSING_MS)) return inReel()
+        checker.execute {
+            val showing = runCatching { signsShowing(signs.known) }.getOrNull()
             main.post {
-                if (!active) return@post
-                if (!open) comments = null
-                if (open) inComments() else inReel()
+                if (!active || openingComments) return@post
+                // Without known signs, trust that they stay open until a press closes them.
+                val sliding = commentsOpen && now() - openedAt < OPENING_MS
+                if (showing != null && signs.known.isNotEmpty() && !sliding) {
+                    if (showing != commentsOpen) App.log(if (showing) "comments are open" else "comments were closed")
+                    commentsOpen = showing
+                }
+                if (commentsOpen) inComments() else inReel()
             }
         }
+    }
+
+    private fun signsShowing(names: List<String>): Boolean {
+        val root = instagramRoot() ?: return false
+        return names.any { id -> root.findAccessibilityNodeInfosByViewId(id).any { it.isVisibleToUser } }
     }
 
     // ---- comments
@@ -192,56 +209,82 @@ class ReelService : AccessibilityService(), Finger.Screen {
         App.log("twist: open comments")
         openingComments = true
         finder.execute {
-            val opened = runCatching { commentButton()?.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
-                .onFailure { App.log("search failed: $it") }.getOrNull() == true
+            val opened = runCatching { pressCommentButton() }
+                .onFailure { App.log("search failed: $it") }.getOrDefault(false)
             if (!opened) runCatching { logScreen("comment button") }
             main.post {
-                if (opened) lookForComments(triesLeft = 6) else {
-                    openingComments = false
+                openingComments = false
+                if (!active) return@post
+                if (opened) {
+                    commentsOpen = true
+                    openedAt = now()
+                    lookForComments(triesLeft = 8)
+                } else {
                     say("Reel Dial can't find the comment button here")
                 }
             }
         }
     }
 
-    /** Checks for the list of comments, and again every so often while it slides in. */
-    private fun lookForComments(triesLeft: Int): Unit = main.postDelayed({
-        finder.execute {
-            val list = runCatching { commentList() }.getOrNull()
-            if (list == null && openingComments && triesLeft == 1) runCatching { logScreen("list of comments") }
-            main.post {
-                when {
-                    !active -> {}
-                    list != null -> { comments = list; openingComments = false; App.log("comments open") }
-                    triesLeft > 1 -> lookForComments(triesLeft - 1)
-                    openingComments -> {
-                        openingComments = false
-                        say("Reel Dial can't find the comments to scroll")
-                    }
-                }
-            }
-        }
-    }, 300).let {}
+    private fun pressCommentButton(): Boolean {
+        val nodes = allNodes(instagramRoot() ?: return false)
+        val button = commentButton(nodes) ?: return false
+        signs.onReel(visibleNames(nodes))
+        return button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
 
-    private fun scrollComments(click: Int) {
-        val list = comments ?: return
+    /** Learns what shows that comments are open, trying again every so often while they slide in. */
+    private fun lookForComments(triesLeft: Int) {
+        main.postDelayed({
+            finder.execute {
+                val nodes = runCatching { allNodes(instagramRoot()!!) }.getOrDefault(emptyList())
+                val list = findList(nodes)
+                val found = signs.pick(visibleNames(nodes)).filter { runCatching { signsShowing(listOf(it)) }.getOrDefault(false) }
+                main.post { onLooked(found, list, triesLeft) }
+            }
+        }, 300)
+    }
+
+    private fun onLooked(found: List<String>, list: AccessibilityNodeInfo?, triesLeft: Int) {
+        if (!active || openingComments || now() - closedAt < CLOSING_MS) return
+        if (found.isNotEmpty() && (commentsOpen || list != null)) {
+            signs.known = found
+            commentList = list
+            commentsOpen = true
+            App.log("comments open: ${found.joinToString { it.substringAfter('/') }}, list ${list?.let(::describe)}")
+        } else if (triesLeft > 1) {
+            lookForComments(triesLeft - 1)
+        } else if (commentsOpen) {
+            finder.execute { runCatching { logScreen("sign of comments") } }
+        }
+    }
+
+    private fun scrollComments(click: Int) = checker.execute {
+        val list = commentList?.takeIf { runCatching { it.refresh() && it.isVisibleToUser }.getOrDefault(false) }
+            ?: runCatching { findList(allNodes(instagramRoot()!!)) }.getOrNull()
+        commentList = list
+        val actions = list?.actionList.orEmpty()
         // Pulling down at the top would close the comments instead of scrolling.
-        val back = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD
-        if (click < 0 && back !in list.actionList) return
-        val area = Rect().also(list::getBoundsInScreen)
-        finger.scroll(click, area.top.toFloat(), minOf(area.bottom, height).toFloat())
+        val atTop = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD in actions &&
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD !in actions
+        if (click < 0 && atTop) return@execute
+        val area = list?.let { Rect().also(it::getBoundsInScreen) }
+        val top = area?.top?.toFloat() ?: (height * 0.45f)
+        val bottom = area?.let { minOf(it.bottom, height).toFloat() } ?: (height * 0.85f)
+        main.post { if (active && commentsOpen) finger.scroll(click, top, bottom) }
     }
 
     private fun closeComments() {
         App.log("close comments")
-        comments = null
+        commentsOpen = false
+        commentList = null
+        closedAt = now()
         performGlobalAction(GLOBAL_ACTION_BACK)
     }
 
-    private fun commentButton(): AccessibilityNodeInfo? {
-        val root = instagramRoot() ?: return null
+    private fun commentButton(nodes: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
         val screen = size
-        return allNodes(root)
+        return nodes
             .filter { node ->
                 val name = node.viewIdResourceName?.substringAfter('/').orEmpty()
                 val area = Rect().also(node::getBoundsInScreen)
@@ -252,24 +295,19 @@ class ReelService : AccessibilityService(), Finger.Screen {
             ?.let { found -> generateSequence(found) { it.parent }.take(4).firstOrNull { it.isClickable } }
     }
 
-    /** The open list of comments. Other lists only count just after we pressed the comment button. */
-    private fun commentList(): AccessibilityNodeInfo? {
-        val nodes = allNodes(instagramRoot() ?: return null)
-        val named = nodes.any { node ->
-            val name = node.viewIdResourceName?.substringAfter('/').orEmpty()
-            node.isVisibleToUser && "comment" in name && COMMENT_PARTS.any { it in name }
-        }
-        if (!named && !openingComments) return null
-        return nodes.filter(::looksLikeList).minByOrNull { Rect().also(it::getBoundsInScreen).height() }
+    /** The comments: the lowest wide list on the screen. The reels are a list too, but start at the top. */
+    private fun findList(nodes: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        val screen = size
+        val area = Rect()
+        return nodes.filter { node ->
+            node.getBoundsInScreen(area)
+            node.isVisibleToUser && node.isScrollable && area.top > screen.y * 0.04f &&
+                area.width() > screen.x * 0.85f && area.height() > screen.y * 0.2f
+        }.maxByOrNull { it.getBoundsInScreen(area); area.top }
     }
 
-    /** A tall, wide list that starts below the top of the screen, unlike the reels themselves. */
-    private fun looksLikeList(node: AccessibilityNodeInfo): Boolean {
-        if (!node.isVisibleToUser || !(node.isScrollable || node.collectionInfo != null)) return false
-        val area = Rect().also(node::getBoundsInScreen)
-        val screen = size
-        return area.width() > screen.x * 0.85f && area.height() > screen.y * 0.2f && area.top > screen.y * 0.08f
-    }
+    private fun visibleNames(nodes: List<AccessibilityNodeInfo>) =
+        nodes.filter { it.isVisibleToUser }.mapNotNullTo(HashSet()) { it.viewIdResourceName }
 
     private fun say(message: String) {
         if (now() - toastAt > 30_000) {
@@ -330,6 +368,8 @@ class ReelService : AccessibilityService(), Finger.Screen {
     // ---- finding the reel's progress bar, on its own thread because a busy screen takes a while
 
     private val finder = Executors.newSingleThreadExecutor()
+    /** Quick checks, so they never wait for a long search. */
+    private val checker = Executors.newSingleThreadExecutor()
 
     override fun findProgressBar(answer: (Finger.Bar?) -> Unit) = finder.execute {
         val bar = runCatching { progressBar() }.onFailure { App.log("search failed: $it") }.getOrNull()
@@ -416,8 +456,10 @@ class ReelService : AccessibilityService(), Finger.Screen {
 
     private companion object {
         const val TAP_MS = 45L
+        /** While comments slide in or out, what is on the screen says little. */
+        const val OPENING_MS = 2500L
+        const val CLOSING_MS = 700L
         const val TAP_GAP_MS = 85L
-        val COMMENT_PARTS = listOf("thread", "composer", "edittext", "row_comment", "list")
         val BAR_NAMES = listOf("scrub", "seek", "progress")
     }
 }

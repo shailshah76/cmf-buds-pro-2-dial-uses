@@ -9,7 +9,8 @@ import kotlin.math.roundToInt
  * The buds only ever report "volume is now X", one step at a time, at most once every ~270 ms.
  * After each click the volume goes straight back to [anchor], so it never drifts. The buds
  * may answer that with late or slightly-off reports, so anything seen within [SETTLE_MS] is
- * treated as an echo and not as a click.
+ * treated as an echo and not as a click. If that leaves the volume off, it is put back again
+ * once the dial has been still for [STILL_MS].
  *
  * The phone's own volume buttons still work: a change they make is kept.
  */
@@ -29,12 +30,16 @@ class VolumeDial(private val max: Int) {
     private var phoneButtonUsed = false
     private var baseline = 0
     private var settleUntil = 0L
+    private var lastClickAt = 0L
+    private var fixesLeft = 0
 
     fun start(current: Int, now: Long) {
         userVolume = current
         // If the volume was just turned up, round up, so the phone's volume buttons never get stuck.
         anchor = pickAnchor(current, max, preferLouder = anchor in 1 until current)
         baseline = anchor
+        lastClickAt = now
+        fixesLeft = MAX_FIXES
         putBack = anchor != current
         settleUntil = if (putBack) now + SETTLE_MS else 0L
     }
@@ -58,10 +63,19 @@ class VolumeDial(private val max: Int) {
             baseline = volume
             return 0
         }
-        if (volume == baseline) return 0
+        if (volume == baseline) {
+            if (volume != anchor && fixesLeft > 0 && now - lastClickAt >= STILL_MS) {
+                fixesLeft--
+                settleUntil = now + SETTLE_MS
+                putBack = true
+            }
+            return 0
+        }
         val direction = if (volume > baseline) 1 else -1
         baseline = anchor
         settleUntil = now + SETTLE_MS
+        lastClickAt = now
+        fixesLeft = MAX_FIXES
         putBack = true
         return direction
     }
@@ -69,6 +83,9 @@ class VolumeDial(private val max: Int) {
     companion object {
         /** Shorter than the buds' fastest gap between two reports (~270 ms). */
         const val SETTLE_MS = 220L
+        const val STILL_MS = 500L
+        /** The buds may be unable to hit the exact volume, so don't argue with them forever. */
+        private const val MAX_FIXES = 3
         private const val AVRCP_MAX = 127
         private const val BUDS_STEPS = 16
 

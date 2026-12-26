@@ -89,4 +89,34 @@ class VolumeDialTest {
         assertEquals(-1, dial.onVolume(7, 3400))
         assertEquals(8, dial.anchor)
     }
+
+    @Test fun `a click lost while the volume is being put back doesn't leave it changed`() {
+        val dial = VolumeDial(15)
+        dial.start(8, 0)
+        val anchor = dial.anchor
+        var volume = anchor + 1
+        assertEquals(1, dial.onVolume(volume, 1000))
+        volume = anchor
+        var now = 1000L
+        while (now < 2500) {
+            now += 30
+            if (now == 1150L) volume = anchor + 1       // too soon after the last one to count
+            assertEquals(0, dial.onVolume(volume, now))
+            if (dial.putBack) volume = dial.anchor
+        }
+        assertEquals(anchor, volume)
+    }
+
+    @Test fun `buds that can't hit the exact volume are only asked a few times`() {
+        val dial = VolumeDial(15)
+        dial.start(8, 0)
+        dial.onVolume(dial.anchor + 1, 1000)
+        var asked = 0
+        for (now in 1030L..20_000L step 30) {
+            assertEquals(0, dial.onVolume(dial.anchor - 1, now))
+            if (dial.putBack) asked++
+        }
+        assertEquals(3, asked)
+        assertEquals(1, dial.onVolume(dial.anchor, 21_000))
+    }
 }

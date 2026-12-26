@@ -21,7 +21,8 @@ audio is connected.
 - `ReelService` is the accessibility service. It decides when to take the dial, finds the progress
   bar and touches the screen.
 - `Finger` turns presses and turns into touches. `VolumeDial` turns volume changes into clicks.
-  `Twist` spots the quick twist that opens comments. All three are plain Kotlin with unit tests.
+  `Twist` spots the quick twist that opens comments, and
+  `CommentSigns` works out how to tell that they're open. All four are plain Kotlin with unit tests.
 - `HoldActivity` receives a hold. It is disabled until "Use press and hold for 2x" is on.
   When Reel Dial isn't in use, it passes the hold on to the normal assistant.
 
@@ -31,7 +32,8 @@ audio is connected.
 - After a hold, Android ignores another for about 5 seconds. A click ends 2x at any time,
   by going to the next reel.
 - The buds send at most about 3 turn clicks a second and wait to tell a press from a double press.
-- Android shows its volume slider when the dial turns, and an app can't hide it.
+- The buds report a turn only as a volume change, so the volume moves one step for a moment before
+  Reel Dial puts it back. Android also shows its volume slider, and an app can't hide it.
 
 ## Build
 
