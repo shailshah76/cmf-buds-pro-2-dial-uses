@@ -119,4 +119,43 @@ class VolumeDialTest {
         assertEquals(3, asked)
         assertEquals(1, dial.onVolume(dial.anchor, 21_000))
     }
+
+    /** Spins the dial up with buds that keep their own volume. Returns the clicks used, or null if never refused. */
+    private fun clicksUntilRefused(max: Int, phoneShowsIt: Boolean): Int? {
+        val dial = VolumeDial(max)
+        dial.start(max / 2, 0)
+        val step = max / 16.0
+        var now = 1000L
+        for (click in 1..8) {
+            var volume = (dial.anchor + click * step).roundToInt()
+            repeat(10) {
+                dial.onVolume(volume, now)
+                if (dial.refused) return click
+                if (dial.putBack && !phoneShowsIt) volume = dial.anchor
+                now += 30
+            }
+        }
+        return null
+    }
+
+    @Test fun `gives up quickly when the buds keep their own volume`() {
+        for (max in listOf(15, 16, 25, 30, 150)) for (shows in listOf(true, false)) {
+            val clicks = clicksUntilRefused(max, shows)
+            assertTrue("max $max shows $shows: $clicks", clicks in 3..5)
+        }
+    }
+
+    @Test fun `buds that are only slow to go back are fine`() {
+        val dial = VolumeDial(25)
+        dial.start(12, 0)
+        val a = dial.anchor
+        var now = 1000L
+        // Every other click still sits on top of the one before it.
+        for (volume in listOf(a + 2, a + 3, a + 2, a + 3, a + 2, a + 3)) {
+            assertEquals(1, dial.onVolume(volume, now))
+            repeat(9) { dial.onVolume(a, now + 30L * (it + 1)) }
+            now += 300
+        }
+        assertFalse(dial.refused)
+    }
 }

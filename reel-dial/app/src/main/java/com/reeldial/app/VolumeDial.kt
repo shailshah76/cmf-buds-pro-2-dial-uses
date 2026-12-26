@@ -1,5 +1,6 @@
 package com.reeldial.app
 
+import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
@@ -27,6 +28,11 @@ class VolumeDial(private val max: Int) {
     var putBack = false
         private set
 
+    /** True once the buds have shown that they won't go back to [anchor], so turning has to stop. */
+    var refused = false
+        private set
+
+    private var farClicks = 0
     private var phoneButtonUsed = false
     private var baseline = 0
     private var settleUntil = 0L
@@ -40,6 +46,7 @@ class VolumeDial(private val max: Int) {
         baseline = anchor
         lastClickAt = now
         fixesLeft = MAX_FIXES
+        farClicks = 0
         putBack = anchor != current
         settleUntil = if (putBack) now + SETTLE_MS else 0L
     }
@@ -50,6 +57,7 @@ class VolumeDial(private val max: Int) {
      */
     fun onVolume(volume: Int, now: Long, phoneButton: Boolean = false): Int {
         putBack = false
+        if (refused) return 0
         if (phoneButton) {
             phoneButtonUsed = true
             return 0
@@ -72,6 +80,12 @@ class VolumeDial(private val max: Int) {
             return 0
         }
         val direction = if (volume > baseline) 1 else -1
+        // One click is one of the buds' steps. Further away means earlier clicks are still there.
+        farClicks = if (abs(volume - anchor) > 2.6 * maxOf(1.0, max.toDouble() / BUDS_STEPS)) farClicks + 1 else 0
+        if (farClicks >= 2) {
+            refused = true
+            return 0
+        }
         baseline = anchor
         settleUntil = now + SETTLE_MS
         lastClickAt = now

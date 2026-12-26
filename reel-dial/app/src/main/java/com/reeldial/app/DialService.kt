@@ -17,7 +17,9 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.view.KeyEvent
 
@@ -30,12 +32,16 @@ import android.view.KeyEvent
  * the reel's own sound carries on.
  *
  * Turns arrive as volume changes. Android's own notice of those can be half a second late, so
- * this checks the volume itself.
+ * this checks the volume itself. That has its own thread, because the main one can be held up
+ * whenever Instagram is busy, and the volume has to go back at once.
  */
 class DialService : Service() {
     private val main = Handler(Looper.getMainLooper())
+    private val volumeThread = HandlerThread("volume", Process.THREAD_PRIORITY_URGENT_AUDIO)
+    private lateinit var volumeHandler: Handler
     private lateinit var audio: AudioManager
-    private lateinit var dial: VolumeDial
+    /** Null when turning is left alone, to change the volume as normal. */
+    private var dial: VolumeDial? = null
     private var session: MediaSession? = null
     private var silence: AudioTrack? = null
     private var otherPlayers = 0
@@ -54,12 +60,10 @@ class DialService : Service() {
         startSession()
         startSilence()
         audio.registerAudioPlaybackCallback(playback, main)
+        volumeThread.start()
+        volumeHandler = Handler(volumeThread.looper)
 
-        dial = VolumeDial(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
-        dial.start(volume(), now())
-        if (dial.putBack) setVolume(dial.anchor)
-        main.post(checkVolume)
-        App.log("dial taken over, volume ${dial.userVolume}, anchor ${dial.anchor}")
+        if (App.usesTurn(this)) volumeHandler.post(::startTurning) else App.log("dial taken over, presses only")
     }
 
     override fun onDestroy() {
@@ -68,22 +72,50 @@ class DialService : Service() {
         audio.unregisterAudioPlaybackCallback(playback)
         session?.release()
         silence?.release()
-        if (volume() != dial.userVolume) setVolume(dial.userVolume)
-        App.log("dial given back")
+        volumeHandler.removeCallbacksAndMessages(null)
+        volumeHandler.post {
+            dial?.let { if (volume() != it.userVolume) setVolume(it.userVolume) }
+            App.log("dial given back")
+        }
+        volumeThread.quitSafely()
         super.onDestroy()
     }
 
-    // ---- turning
+    // ---- turning (all on the volume thread)
+
+    private fun startTurning() {
+        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val dial = VolumeDial(max).also { dial = it }
+        dial.start(volume(), now())
+        if (dial.putBack) setVolume(dial.anchor)
+        checkVolume.run()
+        App.log("dial taken over, volume ${dial.userVolume} of $max, anchor ${dial.anchor}, Android ${Build.VERSION.SDK_INT}")
+    }
+
+    /** The volume won't stay put, so leave turning to do what it normally does. */
+    private fun stopTurning(userVolume: Int) {
+        App.log("volume won't stay at $userVolume (now ${volume()}): turning switched off")
+        dial = null
+        App.setUsesTurn(this, false)
+        // The buds may listen once the dial is still.
+        for (wait in longArrayOf(600, 1500)) volumeHandler.postDelayed({ if (volume() != userVolume) setVolume(userVolume) }, wait)
+        main.post {
+            App.service?.say("Turning now only changes the volume. Double or triple press to scroll comments.")
+        }
+    }
 
     private val checkVolume = object : Runnable {
         override fun run() {
-            main.postDelayed(this, CHECK_MS)
+            val dial = dial ?: return
+            volumeHandler.postDelayed(this, CHECK_MS)
             val v = volume()
             val click = dial.onVolume(v, now(), App.service?.phoneVolumeKeyUsed() == true)
+            if (dial.refused) return stopTurning(dial.userVolume)
             if (dial.putBack) setVolume(dial.anchor)
             if (click != 0) {
                 App.log("turn $click (volume $v)")
-                App.service?.onTurn(click)
+                val at = now()
+                main.post { App.service?.onTurn(click, at) }
             }
         }
     }
@@ -93,6 +125,8 @@ class DialService : Service() {
     private fun setVolume(v: Int) {
         runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, v, 0) }
             .onFailure { App.log("couldn't set volume: ${it.message}") }
+        val after = volume()
+        if (after != v) App.log("phone ignored volume $v, still $after")
     }
 
     // ---- pressing

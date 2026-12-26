@@ -40,10 +40,12 @@ class ReelService : AccessibilityService(), Finger.Screen {
         private set
 
     private var instagramInFront = false
+    private var looking = false
+    private var lookAgain = false
     private var lastStroke: GestureDescription.StrokeDescription? = null
     @Volatile private var barId: String? = null
-    private var volumeKeyDown = false
-    private var volumeKeyAt = -10_000L
+    @Volatile private var volumeKeyDown = false
+    @Volatile private var volumeKeyAt = -10_000L
     private var toastAt = -60_000L
 
     private val twist = Twist()
@@ -63,6 +65,7 @@ class ReelService : AccessibilityService(), Finger.Screen {
             screen,
             IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) },
         )
+        rememberScreen(false)
         App.service = this
         refresh()
     }
@@ -77,6 +80,7 @@ class ReelService : AccessibilityService(), Finger.Screen {
         main.removeCallbacksAndMessages(null)
         finder.shutdown()
         checker.shutdown()
+        watcher.shutdown()
         super.onDestroy()
     }
 
@@ -97,10 +101,28 @@ class ReelService : AccessibilityService(), Finger.Screen {
     fun refresh() {
         main.removeCallbacks(recheck)
         if (!App.isOn(this)) return setActive(false)
-        val front = appInFront()
+        if (looking) {
+            lookAgain = true
+            return
+        }
+        looking = true
+        // Asking what is in front can mean waiting for that app, so not on this thread.
+        watcher.execute {
+            val front = runCatching { appInFront() }.getOrNull()
+            main.post { onFront(front) }
+        }
+    }
+
+    private fun onFront(front: String?) {
+        looking = false
+        if (!App.isOn(this)) return setActive(false)
         if (front != null) instagramInFront = front == App.INSTAGRAM
         else main.postDelayed(recheck, 250)       // mid-change: ask again in a moment
         setActive(instagramInFront && power.isInteractive && budsConnected())
+        if (lookAgain) {
+            lookAgain = false
+            refresh()
+        }
     }
 
     private val recheck = Runnable { refresh() }
@@ -156,21 +178,22 @@ class ReelService : AccessibilityService(), Finger.Screen {
 
     // ---- what the dial does
 
-    // With comments open, turning scrolls them, a press closes them, and the rest does nothing.
+    // With comments open, turning scrolls them, and so do double and triple presses. A press closes them.
 
     fun onPress() = act(inComments = ::closeComments) { finger.flick(1) }
 
-    fun onDoublePress() = act { finger.like() }
+    fun onDoublePress() = act(inComments = { scrollComments(1) }) { finger.like() }
 
-    fun onTriplePress() = act { finger.flick(-1) }
+    fun onTriplePress() = act(inComments = { scrollComments(-1) }) { finger.flick(-1) }
 
     fun onHold() = act {
         finger.toggleHold()
         App.log(if (finger.holding) "2x on" else "2x off")
     }
 
-    fun onTurn(click: Int) = act(inComments = { scrollComments(click) }) {
-        if (twist.onClick(click, now())) {
+    /** [at]: when the dial was turned, which may be a little while ago if Instagram was busy. */
+    fun onTurn(click: Int, at: Long) = act(inComments = { scrollComments(click) }) {
+        if (twist.onClick(click, at)) {
             finger.undoSeek()
             openComments()
         } else {
@@ -309,7 +332,7 @@ class ReelService : AccessibilityService(), Finger.Screen {
     private fun visibleNames(nodes: List<AccessibilityNodeInfo>) =
         nodes.filter { it.isVisibleToUser }.mapNotNullTo(HashSet()) { it.viewIdResourceName }
 
-    private fun say(message: String) {
+    fun say(message: String) {
         if (now() - toastAt > 30_000) {
             toastAt = now()
             Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
@@ -370,6 +393,7 @@ class ReelService : AccessibilityService(), Finger.Screen {
     private val finder = Executors.newSingleThreadExecutor()
     /** Quick checks, so they never wait for a long search. */
     private val checker = Executors.newSingleThreadExecutor()
+    private val watcher = Executors.newSingleThreadExecutor()
 
     override fun findProgressBar(answer: (Finger.Bar?) -> Unit) = finder.execute {
         val bar = runCatching { progressBar() }.onFailure { App.log("search failed: $it") }.getOrNull()
@@ -424,18 +448,29 @@ class ReelService : AccessibilityService(), Finger.Screen {
             .firstOrNull { it.packageName?.toString() == App.INSTAGRAM }
     }
 
-    /** Android remembers what was on screen and doesn't notice everything that changes since. */
+    /**
+     * Android remembers what was on screen. It doesn't notice everything that changes, and it holds
+     * up the main thread to ask Instagram about it, so only remember things during a search.
+     */
+    private fun rememberScreen(on: Boolean) {
+        if (Build.VERSION.SDK_INT >= 33) setCacheEnabled(on)
+    }
+
     private fun forgetOldScreen() {
-        if (Build.VERSION.SDK_INT >= 33) clearCache()
-        else serviceInfo = serviceInfo        // on older versions, setting this clears it too
+        if (Build.VERSION.SDK_INT < 33) serviceInfo = serviceInfo        // setting this clears it
     }
 
     private fun allNodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
         val found = arrayListOf(root)
         var i = 0
-        while (i < found.size && found.size < 2000) {
-            val node = found[i++]
-            for (c in 0 until node.childCount) node.getChild(c)?.let(found::add)
+        rememberScreen(true)
+        try {
+            while (i < found.size && found.size < 2000) {
+                val node = found[i++]
+                for (c in 0 until node.childCount) node.getChild(c)?.let(found::add)
+            }
+        } finally {
+            rememberScreen(false)
         }
         return found
     }

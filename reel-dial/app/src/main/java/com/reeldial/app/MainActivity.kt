@@ -25,6 +25,8 @@ class MainActivity : Activity() {
     private lateinit var page: LinearLayout
     private lateinit var onSwitch: Switch
     private lateinit var holdSwitch: Switch
+    private lateinit var turnSwitch: Switch
+    private lateinit var turnNote: TextView
     private lateinit var status: TextView
     private lateinit var accessibility: Button
 
@@ -45,7 +47,10 @@ class MainActivity : Activity() {
         text("Press: next reel\nDouble press: like\nTriple press: previous reel\n" +
             "Turn: back or ahead in the reel\nHold: 2x on, again for off\n" +
             "Quick twist there and back: open comments")
-        text("With comments open, turn to scroll and press to close.")
+        text("With comments open:\nDouble press or turn: scroll down\nTriple press or turn back: scroll up\n" +
+            "Press: close")
+        turnSwitch = switch("Use turning", 16f) { App.setUsesTurn(this, it); show() }
+        turnNote = text("", 13f)
         holdSwitch = switch("Use press and hold for 2x", 16f) { use ->
             App.setUsesHold(this, use)
             if (use) toast("Hold the dial once, pick Reel Dial, then Always")
@@ -71,6 +76,14 @@ class MainActivity : Activity() {
     private fun show() {
         onSwitch.isChecked = App.isOn(this)
         holdSwitch.isChecked = App.usesHold(this)
+        val turn = App.usesTurn(this)
+        turnSwitch.isChecked = turn
+        turnNote.text = if (turn) {
+            "The volume moves for a moment with each turn. If it won't go back, this switches itself off."
+        } else {
+            "Off: turning only changes the volume. It switches itself off if the volume won't go back " +
+                "after a turn. To open comments, tap them on the screen."
+        }
         val service = App.service
         accessibility.visibility = if (service == null) View.VISIBLE else View.GONE
         status.text = when {
@@ -83,7 +96,7 @@ class MainActivity : Activity() {
 
     private fun copyReport() {
         val report = "Reel Dial ${BuildConfig.VERSION_NAME}, ${Build.MANUFACTURER} ${Build.MODEL}, " +
-            "Android ${Build.VERSION.RELEASE}, on=${App.isOn(this)}, hold=${App.usesHold(this)}\n${App.logText()}"
+            "Android ${Build.VERSION.RELEASE}, on=${App.isOn(this)}, hold=${App.usesHold(this)}, turn=${App.usesTurn(this)}\n${App.logText()}"
         getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Reel Dial", report))
         toast("Report copied")
     }

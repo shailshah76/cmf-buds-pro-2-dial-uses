@@ -11,10 +11,11 @@ import android.util.Log
 object App {
     private const val PREFS = "settings"
     private const val KEY_ON = "on"
+    private const val KEY_TURN = "turn"
     const val INSTAGRAM = "com.instagram.android"
 
     /** Set while the accessibility service is running. */
-    var service: ReelService? = null
+    @Volatile var service: ReelService? = null
 
     fun isOn(c: Context) = prefs(c).getBoolean(KEY_ON, false)
 
@@ -24,6 +25,11 @@ object App {
         service?.refresh()
         TileService.requestListeningState(c, ComponentName(c, ToggleTile::class.java))
     }
+
+    /** Whether turning controls Reels. If not, it changes the volume as normal. */
+    fun usesTurn(c: Context) = prefs(c).getBoolean(KEY_TURN, true)
+
+    fun setUsesTurn(c: Context, use: Boolean) = prefs(c).edit().putBoolean(KEY_TURN, use).apply()
 
     private fun holdActivity(c: Context) = ComponentName(c, HoldActivity::class.java)
 
